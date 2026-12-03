@@ -1,15 +1,15 @@
 //
 // il2cpp_dump.mm — 注入式 IL2CPP 运行时 dump 模块
 //
-// 形态：裸 dylib，丢进 LiveContainer 的 Tweaks 目录
-// 作用：游戏跑起来后，直接调 il2cpp 导出 API 遍历域/程序集/类/方法，
-//       输出 dump.cs 风格的文本 + RVA 表，写到 App 的 Documents 目录
-//
-// 关键：不需要解密后的二进制，不需要 global-metadata.dat。
-//       运行时内存里的 il2cpp 元数据本来就是解密状态。
+// v2：可观测性增强版
+//   - 轮询等 il2cpp 就绪（不再死等固定秒数）
+//   - 每一步都 NSLog + fprintf(stderr) 双写
+//   - 完成/失败都弹 UIAlert，界面上直接看到结果和路径
+//   - 同时写 Documents / tmp / Library/Caches 三个位置
 //
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
@@ -17,18 +17,13 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 
-// ─────────────────────────────────────────────────────────────
-// il2cpp 导出函数签名（只声明用到的）
-// ─────────────────────────────────────────────────────────────
 typedef struct Il2CppDomain   Il2CppDomain;
 typedef struct Il2CppAssembly Il2CppAssembly;
 typedef struct Il2CppImage    Il2CppImage;
 typedef struct Il2CppClass    Il2CppClass;
 typedef struct Il2CppMethod   MethodInfo;
-typedef struct Il2CppType     Il2CppType;
-
-typedef struct { void *klass; void *monitor; } Il2CppObject;
 
 static Il2CppDomain   *(*p_domain_get)(void);
 static size_t          (*p_domain_get_assemblies)(Il2CppDomain *, size_t *);
@@ -41,17 +36,19 @@ static const char     *(*p_class_get_namespace)(Il2CppClass *);
 static const void     *(*p_class_get_methods)(Il2CppClass *, void **);
 static const char     *(*p_method_get_name)(MethodInfo *);
 static uint32_t        (*p_method_get_param_count)(MethodInfo *);
-static const Il2CppType *(*p_method_get_return_type)(MethodInfo *);
-static const Il2CppType *(*p_method_get_param)(MethodInfo *, uint32_t);
-static char*           (*p_type_get_name)(const Il2CppType *);
-static void            (*p_free)(void *);
 static int32_t         (*p_thread_attach)(Il2CppDomain *);
 
 static const char *kTargetImage = "UnityFramework";
 static uintptr_t g_base = 0;
-static void *g_il2cpp = NULL;
+static int g_ptrOff = -1;
 
-// ─────────────────────────────────────────────────────────────
+// 日志：NSLog + stderr 双写
+#define LOG(fmt, ...) do { \
+    NSLog(@"[dump] " fmt, ##__VA_ARGS__); \
+    fprintf(stderr, "[dump] " fmt "\n", ##__VA_ARGS__); \
+    fflush(stderr); \
+} while (0)
+
 static uintptr_t FindBase(void) {
     if (g_base) return g_base;
     uint32_t n = _dyld_image_count();
@@ -59,13 +56,13 @@ static uintptr_t FindBase(void) {
         const char *name = _dyld_get_image_name(i);
         if (name && strstr(name, kTargetImage)) {
             g_base = (uintptr_t)_dyld_get_image_header(i);
+            LOG("image found: %s base=0x%lx", name, (unsigned long)g_base);
             return g_base;
         }
     }
     return 0;
 }
 
-// il2cpp 的符号在 UnityFramework 里，用 RTLD_DEFAULT 全局查找
 static void *Sym(const char *name) {
     void *p = dlsym(RTLD_DEFAULT, name);
     if (p) return p;
@@ -74,68 +71,74 @@ static void *Sym(const char *name) {
 }
 
 static bool ResolveAll(void) {
-    g_il2cpp = dlopen("@rpath/UnityFramework.framework/UnityFramework", RTLD_LAZY);
-    if (!g_il2cpp) g_il2cpp = dlopen("UnityFramework", RTLD_LAZY);
+    dlopen("@rpath/UnityFramework.framework/UnityFramework", RTLD_LAZY);
+    dlopen("UnityFramework", RTLD_LAZY);
 
-#define R(v, n) do { *(void **)(&v) = Sym(n); if (!v) { NSLog(@"[dump] missing %s", n); return false; } } while (0)
-    R(p_domain_get,                "il2cpp_domain_get");
-    R(p_domain_get_assemblies,     "il2cpp_domain_get_assemblies");
-    R(p_assembly_get_image,        "il2cpp_assembly_get_image");
-    R(p_image_get_name,            "il2cpp_image_get_name");
-    R(p_image_get_class_count,     "il2cpp_image_get_class_count");
-    R(p_image_get_class,           "il2cpp_image_get_class");
-    R(p_class_get_name,            "il2cpp_class_get_name");
-    R(p_class_get_namespace,       "il2cpp_class_get_namespace");
-    R(p_class_get_methods,         "il2cpp_class_get_methods");
-    R(p_method_get_name,           "il2cpp_method_get_name");
-    R(p_method_get_param_count,    "il2cpp_method_get_param_count");
-    R(p_method_get_return_type,    "il2cpp_method_get_return_type");
-    R(p_method_get_param,          "il2cpp_method_get_param");
+#define R(v, n) do { \
+    *(void **)(&v) = Sym(n); \
+    if (!v) { LOG("missing symbol: %s", n); return false; } \
+} while (0)
+    R(p_domain_get,             "il2cpp_domain_get");
+    R(p_domain_get_assemblies,  "il2cpp_domain_get_assemblies");
+    R(p_assembly_get_image,     "il2cpp_assembly_get_image");
+    R(p_image_get_name,         "il2cpp_image_get_name");
+    R(p_image_get_class_count,  "il2cpp_image_get_class_count");
+    R(p_image_get_class,        "il2cpp_image_get_class");
+    R(p_class_get_name,         "il2cpp_class_get_name");
+    R(p_class_get_namespace,    "il2cpp_class_get_namespace");
+    R(p_class_get_methods,      "il2cpp_class_get_methods");
+    R(p_method_get_name,        "il2cpp_method_get_name");
+    R(p_method_get_param_count, "il2cpp_method_get_param_count");
 #undef R
-
-    // 这几个是可选，老版本可能没有
-    *(void **)(&p_type_get_name) = Sym("il2cpp_type_get_name");
-    *(void **)(&p_free)          = Sym("il2cpp_free");
     *(void **)(&p_thread_attach) = Sym("il2cpp_thread_attach");
+    LOG("symbols resolved ok (thread_attach=%s)", p_thread_attach ? "yes" : "no");
     return true;
 }
 
-// ─────────────────────────────────────────────────────────────
-// MethodInfo 的 methodPointer 偏移随 il2cpp 版本变，用启发式探测
-// ─────────────────────────────────────────────────────────────
-static int g_ptrOff = -1;
-
 static uintptr_t GuessMethodPointer(MethodInfo *m) {
-    // MethodInfo 开头固定是 Il2CppMethodPointer methodPointer（8 字节对齐）
-    // 老版本直接在 offset 0；新版本可能前面有 virtualMethod 等
     if (g_ptrOff >= 0) return *(uintptr_t *)((uint8_t *)m + g_ptrOff);
-
-    for (int off = 0; off <= 0x20; off += 8) {
+    for (int off = 0; off <= 0x40; off += 8) {
         uintptr_t v = *(uintptr_t *)((uint8_t *)m + off);
         if (v < 0x1000) continue;
-        // 落在 UnityFramework 的 __TEXT 范围内就算命中
-        if (g_base && v >= g_base && v < g_base + 0x14000000ULL) {
+        if (g_base && v >= g_base && v < g_base + 0x20000000ULL) {
             g_ptrOff = off;
+            LOG("methodPointer offset = 0x%x", off);
             return v;
         }
     }
     return 0;
 }
 
-// ─────────────────────────────────────────────────────────────
-// dump 主逻辑
-// ─────────────────────────────────────────────────────────────
-static void DumpTo(NSString *outPath) {
+static void ShowAlert(NSString *title, NSString *msg) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *w = nil;
+        for (UIWindow *x in UIApplication.sharedApplication.windows) {
+            if (x.isKeyWindow) { w = x; break; }
+        }
+        if (!w) w = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+        UIViewController *vc = w.rootViewController;
+        if (!vc) { vc = [UIViewController new]; w.rootViewController = vc; [w makeKeyAndVisible]; }
+
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:title
+                                                                  message:msg
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [vc presentViewController:a animated:YES completion:nil];
+    });
+}
+
+static id RunDump(void) {
     NSMutableString *sb = [NSMutableString stringWithCapacity:1 << 22];
-    [sb appendFormat:@"// il2cpp runtime dump\n// image base: 0x%lx\n\n", (unsigned long)g_base];
+    [sb appendFormat:@"// il2cpp runtime dump\n// base: 0x%lx\n\n", (unsigned long)g_base];
 
     Il2CppDomain *domain = p_domain_get();
-    if (!domain) { NSLog(@"[dump] domain null"); return; }
+    if (!domain) return @"ERR: il2cpp_domain_get() 返回 NULL";
     if (p_thread_attach) p_thread_attach(domain);
 
     size_t asmCount = 0;
     Il2CppAssembly **asms = (Il2CppAssembly **)p_domain_get_assemblies(domain, &asmCount);
-    NSLog(@"[dump] assemblies: %zu", asmCount);
+    LOG("assemblies: %zu", asmCount);
+    if (!asms || asmCount == 0) return @"ERR: assemblies 为 0";
 
     NSUInteger totalClass = 0, totalMethod = 0;
 
@@ -144,9 +147,7 @@ static void DumpTo(NSString *outPath) {
         if (!img) continue;
         const char *imgName = p_image_get_name(img);
         size_t clsCount = p_image_get_class_count(img);
-
-        [sb appendFormat:@"// ===== image: %s  (%zu classes) =====\n\n",
-            imgName ? imgName : "?", clsCount];
+        [sb appendFormat:@"// ===== %s (%zu) =====\n\n", imgName ? imgName : "?", clsCount];
 
         for (size_t c = 0; c < clsCount; c++) {
             Il2CppClass *k = p_image_get_class(img, c);
@@ -167,12 +168,10 @@ static void DumpTo(NSString *outPath) {
                 if (!mn) continue;
                 uintptr_t ptr = GuessMethodPointer(mi);
                 uint64_t rva = (g_base && ptr) ? (uint64_t)(ptr - g_base) : 0;
-                uint32_t pc = p_method_get_param_count(mi);
-                [sb appendFormat:@"    // RVA: 0x%llX\n    void %s(%u params) { }\n",
-                    (unsigned long long)rva, mn, pc];
+                [sb appendFormat:@"    // RVA: 0x%llX\n    void %s(%u) { }\n",
+                    (unsigned long long)rva, mn, p_method_get_param_count(mi)];
                 totalMethod++;
             }
-
             [sb appendString:@"  }\n"];
             if (ns && ns[0]) [sb appendString:@"}\n"];
             [sb appendString:@"\n"];
@@ -181,37 +180,85 @@ static void DumpTo(NSString *outPath) {
 
     [sb appendFormat:@"\n// total: %lu classes, %lu methods\n",
         (unsigned long)totalClass, (unsigned long)totalMethod];
-
-    NSError *err = nil;
-    [sb writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:&err];
-    if (err) NSLog(@"[dump] write failed: %@", err);
-    else NSLog(@"[dump] wrote %@ (%lu classes, %lu methods)", outPath,
-               (unsigned long)totalClass, (unsigned long)totalMethod);
+    LOG("dump done: %lu classes, %lu methods, ptrOff=%d",
+        (unsigned long)totalClass, (unsigned long)totalMethod, g_ptrOff);
+    return sb;
 }
 
 static void *DumpThread(void *) {
+    LOG("=== il2cpp_dump v2 start ===");
+
     for (int i = 0; i < 600; i++) {
-        if (FindBase() && Sym("il2cpp_domain_get")) break;
+        if (FindBase()) break;
         usleep(100 * 1000);
     }
-    if (!FindBase()) { NSLog(@"[dump] UnityFramework never loaded"); return NULL; }
-    if (!ResolveAll()) { NSLog(@"[dump] resolve failed"); return NULL; }
+    if (!FindBase()) {
+        LOG("UnityFramework never loaded");
+        ShowAlert(@"il2cpp_dump", @"失败：UnityFramework 未加载");
+        return NULL;
+    }
+    if (!ResolveAll()) {
+        ShowAlert(@"il2cpp_dump", @"失败：il2cpp 符号解析失败，看日志");
+        return NULL;
+    }
 
-    // 等 Unity 完成初始化，元数据这时候才齐
-    sleep(8);
+    // 轮询等 il2cpp 初始化，最多 120 秒
+    Il2CppDomain *d = NULL;
+    size_t n = 0;
+    for (int i = 0; i < 120; i++) {
+        d = p_domain_get();
+        if (d) {
+            Il2CppAssembly **a = (Il2CppAssembly **)p_domain_get_assemblies(d, &n);
+            if (a && n > 0) { LOG("ready after %d s, assemblies=%zu", i, n); break; }
+        }
+        sleep(1);
+    }
+    if (!d || n == 0) {
+        LOG("il2cpp never ready (domain=%p, asm=%zu)", d, n);
+        ShowAlert(@"il2cpp_dump", [NSString stringWithFormat:@"失败：等 120 秒 il2cpp 仍未就绪\ndomain=%p asm=%zu", d, n]);
+        return NULL;
+    }
 
-    NSString *dir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-    NSString *out = [dir stringByAppendingPathComponent:@"il2cpp_dump.cs"];
-    DumpTo(out);
+    id res = RunDump();
+    if ([res isKindOfClass:[NSString class]]) {
+        LOG("abort: %@", res);
+        ShowAlert(@"il2cpp_dump", res);
+        return NULL;
+    }
 
-    // 再存一份到 tmp，方便用 Filza / 文件 App 取
-    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"il2cpp_dump.cs"];
-    [[NSFileManager defaultManager] copyItemAtPath:out toPath:tmp error:nil];
+    NSData *data = [(NSString *)res dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableArray *written = [NSMutableArray array];
+
+    NSArray *dirs = @[
+        [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject] ?: @"/tmp",
+        NSTemporaryDirectory() ?: @"/tmp",
+        [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject] ?: @"/tmp",
+    ];
+    for (NSString *d2 in dirs) {
+        NSString *p = [d2 stringByAppendingPathComponent:@"il2cpp_dump.cs"];
+        NSError *e = nil;
+        if ([data writeToFile:p options:NSDataWritingAtomic error:&e]) {
+            [written addObject:p];
+            LOG("wrote %@ (%lu bytes)", p, (unsigned long)data.length);
+        } else {
+            LOG("write failed %@ : %@", p, e.localizedDescription);
+        }
+    }
+
+    if (written.count == 0) {
+        ShowAlert(@"il2cpp_dump", @"dump 成功但写文件全部失败，看日志");
+    } else {
+        ShowAlert(@"il2cpp_dump 完成",
+                  [NSString stringWithFormat:@"%lu 字节\n\n%@",
+                   (unsigned long)data.length,
+                   [written componentsJoinedByString:@"\n"]]);
+    }
     return NULL;
 }
 
 __attribute__((constructor))
 static void Il2CppDumpInit(void) {
+    LOG("constructor called");
     pthread_t t;
     pthread_create(&t, NULL, DumpThread, NULL);
     pthread_detach(t);
