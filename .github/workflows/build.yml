@@ -33,6 +33,18 @@ jobs:
           ls -lh libIl2CppDump.dylib
           file libIl2CppDump.dylib
 
+      - name: Install ldid
+        run: |
+          brew install ldid || brew install ProcursusTeam/ldid/ldid
+
+      - name: Sign (ad-hoc)
+        run: |
+          ldid -S libIl2CppDump.dylib
+          echo "--- codesign ---"
+          codesign -dv libIl2CppDump.dylib 2>&1 || true
+          echo "--- ldid -e ---"
+          ldid -e libIl2CppDump.dylib || true
+
       - uses: actions/upload-artifact@v4
         with:
           name: libIl2CppDump
