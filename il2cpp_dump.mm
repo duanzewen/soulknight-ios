@@ -259,6 +259,12 @@ static void *DumpThread(void *) {
 __attribute__((constructor))
 static void Il2CppDumpInit(void) {
     LOG("constructor called");
+    // 立刻弹一个「已加载」的框：用来确认 dylib 到底有没有被注入。
+    // 看到这个框 = 注入链通了；看不到 = LiveContainer 没加载它，跟 dump 逻辑无关。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        ShowAlert(@"dylib 已加载", @"il2cpp_dump v2 已注入，开始等 Unity 初始化…");
+    });
     pthread_t t;
     pthread_create(&t, NULL, DumpThread, NULL);
     pthread_detach(t);
