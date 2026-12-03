@@ -1,0 +1,40 @@
+name: build-dylib
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build libIl2CppDump.dylib
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang++ -isysroot "$SDK" \
+            -target arm64-apple-ios15.0 \
+            -std=c++17 -O2 -fobjc-arc \
+            -fno-rtti -fno-exceptions \
+            -dynamiclib \
+            -install_name @rpath/libIl2CppDump.dylib \
+            -framework Foundation \
+            -framework UIKit \
+            -o libIl2CppDump.dylib \
+            il2cpp_dump.mm
+          ls -lh libIl2CppDump.dylib
+          file libIl2CppDump.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libIl2CppDump
+          path: libIl2CppDump.dylib
+          if-no-files-found: error
